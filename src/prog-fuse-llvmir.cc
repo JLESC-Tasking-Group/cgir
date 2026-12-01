@@ -654,6 +654,10 @@ emit_grid_barrier(llvm::IRBuilder<> & b, llvm::Module & M)
 {
     llvm::LLVMContext & ctx = M.getContext();
     llvm::Type * i32 = llvm::Type::getInt32Ty(ctx);
+    /* Device scope (PTX .gpu) so the barrier only orders the blocks of one
+     * kernel. Without a scope, LLVM atomics are system-wide (.sys), whose
+     * acquire/release also order memory with the host. */
+    const llvm::SyncScope::ID gpu_scope = ctx.getOrInsertSyncScopeID("device");
     llvm::Function * F = b.GetInsertBlock()->getParent();
     /* the program's own state, when the kernel takes it as a parameter; else
      * the module's (shared by every launch of the module: only safe when no
@@ -700,7 +704,7 @@ emit_grid_barrier(llvm::IRBuilder<> & b, llvm::Module & M)
     b.SetInsertPoint(leader);
     llvm::Value * gen0 = b.CreateAtomicRMW(
         llvm::AtomicRMWInst::Add, st.generation, k0(),
-        llvm::MaybeAlign(4), llvm::AtomicOrdering::Acquire);
+        llvm::MaybeAlign(4), llvm::AtomicOrdering::Acquire, gpu_scope);
 
     llvm::Value * nblocks = b.CreateMul(
         b.CreateMul(sreg(llvm::Intrinsic::nvvm_read_ptx_sreg_nctaid_x),
@@ -709,7 +713,7 @@ emit_grid_barrier(llvm::IRBuilder<> & b, llvm::Module & M)
 
     llvm::Value * arrived = b.CreateAtomicRMW(
         llvm::AtomicRMWInst::Add, st.count, k1(),
-        llvm::MaybeAlign(4), llvm::AtomicOrdering::AcquireRelease);
+        llvm::MaybeAlign(4), llvm::AtomicOrdering::AcquireRelease, gpu_scope);
     b.CreateCondBr(b.CreateICmpEQ(arrived, b.CreateSub(nblocks, k1())),
                    release, wait);
 
@@ -718,9 +722,9 @@ emit_grid_barrier(llvm::IRBuilder<> & b, llvm::Module & M)
      *     that still includes this one. */
     b.SetInsertPoint(release);
     b.CreateAtomicRMW(llvm::AtomicRMWInst::Xchg, st.count, k0(),
-                      llvm::MaybeAlign(4), llvm::AtomicOrdering::Release);
+                      llvm::MaybeAlign(4), llvm::AtomicOrdering::Release, gpu_scope);
     b.CreateAtomicRMW(llvm::AtomicRMWInst::Add, st.generation, k1(),
-                      llvm::MaybeAlign(4), llvm::AtomicOrdering::AcquireRelease);
+                      llvm::MaybeAlign(4), llvm::AtomicOrdering::AcquireRelease, gpu_scope);
     b.CreateBr(done);
 
     /* 3b. Everyone else spins until the generation moves. The read is an atomic
@@ -729,7 +733,7 @@ emit_grid_barrier(llvm::IRBuilder<> & b, llvm::Module & M)
     b.SetInsertPoint(wait);
     llvm::Value * gen = b.CreateAtomicRMW(
         llvm::AtomicRMWInst::Add, st.generation, k0(),
-        llvm::MaybeAlign(4), llvm::AtomicOrdering::Acquire);
+        llvm::MaybeAlign(4), llvm::AtomicOrdering::Acquire, gpu_scope);
     b.CreateCondBr(b.CreateICmpEQ(gen, gen0), wait, done);
 
     /* 4. Re-join the block: the threads that were not the leader waited here,
@@ -998,7 +1002,7 @@ optimize_module(llvm::Module & M, llvm::TargetMachine * tm, const std::string & 
         /* 1. cleanup: promote reconstruction allocas + remove inter-loop cruft */
         llvm::FunctionPassManager FPM1;
         FPM1.addPass(llvm::SROAPass(llvm::SROAOptions::ModifyCFG));
-        FPM1.addPass(llvm::InstCombinePass());
+        FPM1.addPass(llvm::InstCombinePass(llvm::InstCombineOptions().setVerifyFixpoint(false)));
         FPM1.addPass(llvm::SimplifyCFGPass());
         llvm::ModulePassManager MPM1;
         MPM1.addPass(llvm::createModuleToFunctionPassAdaptor(std::move(FPM1)));
@@ -4113,8 +4117,8 @@ device_specialize_for_analysis(llvm::Function & entry, const command_prog_t * pr
 
     run_module_passes(*C, TM, [] (llvm::PassBuilder & PB, llvm::ModulePassManager & MPM) {
         if (llvm::Error err = PB.parsePassPipeline(MPM,
-                "function(sccp,instcombine,simplifycfg,early-cse,"
-                "loop-simplify,lcssa,loop(indvars),instcombine)"))
+                "function(sccp,instcombine<no-verify-fixpoint>,simplifycfg,early-cse,"
+                "loop-simplify,lcssa,loop(indvars),instcombine<no-verify-fixpoint>)"))
             llvm::consumeError(std::move(err));
     });
     /* CGIR_NOALIAS_DUMP=dir: keep the specialized copies, to see what the
@@ -4448,7 +4452,7 @@ strip_block_barriers_and_merge(llvm::Module & M, llvm::Function & F, llvm::Targe
         });
     };
     hoist_argument_casts(F);
-    run("function(sccp,simplifycfg,instcombine,early-cse,loop-simplify,lcssa,"
+    run("function(sccp,simplifycfg,instcombine<no-verify-fixpoint>,early-cse,loop-simplify,lcssa,"
         "loop(loop-rotate,indvars,loop-deletion),simplifycfg,early-cse,loop-simplify,lcssa)");
     /* fuse pairwise: each round may expose the next pair */
     for (int i = 0 ; i < 8 ; ++i)
@@ -4460,8 +4464,8 @@ strip_block_barriers_and_merge(llvm::Module & M, llvm::Function & F, llvm::Targe
     }
     /* the fused loop carries one copy of the counter per body: indvars makes
      * them one, so gvn sees body 2's load of x[i] read body 1's store */
-    run("function(loop-simplify,lcssa,loop(indvars),gvn,instcombine,simplifycfg,loop-simplify,"
-        "loop-mssa(licm),dse,instcombine,simplifycfg)");
+    run("function(loop-simplify,lcssa,loop(indvars),gvn,instcombine<no-verify-fixpoint>,simplifycfg,loop-simplify,"
+        "loop-mssa(licm),dse,instcombine<no-verify-fixpoint>,simplifycfg)");
     return true;
 }
 
@@ -4641,7 +4645,7 @@ reoptimize_after_noalias(llvm::Module & M, llvm::TargetMachine * TM)
 {
     run_module_passes(M, TM, [] (llvm::PassBuilder & PB, llvm::ModulePassManager & MPM) {
         if (llvm::Error err = PB.parsePassPipeline(MPM,
-                "function(early-cse<memssa>,gvn,loop-mssa(licm),dse,instcombine,simplifycfg)"))
+                "function(early-cse<memssa>,gvn,loop-mssa(licm),dse,instcombine<no-verify-fixpoint>,simplifycfg)"))
             llvm::consumeError(std::move(err));
     });
 }
