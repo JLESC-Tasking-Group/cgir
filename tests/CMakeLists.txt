@@ -32,3 +32,7 @@ foreach(TEST_FILE ${TEST_SOURCES})
     target_link_libraries(${TEST_NAME} PRIVATE ${CGIR})
     add_test(NAME ${TEST_NAME} COMMAND ${TEST_NAME})
 endforeach()
+
+# pack and pack-random check the coarsest partition: the refinement's, not always the greedy
+# packing's (CGIR_PACK_STRATEGY default)
+set_tests_properties(pack pack-random PROPERTIES ENVIRONMENT CGIR_PACK_STRATEGY=refinement)

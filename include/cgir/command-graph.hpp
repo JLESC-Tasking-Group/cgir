@@ -97,6 +97,10 @@ typedef uint64_t command_graph_walk_id_t;
 /* Issues the stamp for one walk. Incremented once per walk, not per node. */
 extern std::atomic<command_graph_walk_id_t> command_graph_walk_id_next;
 
+/* Issues each node its creation index: a recorded graph creates its nodes in
+ * program order, which the `pack` strategies of CGIR_PACK_STRATEGY replay. */
+inline std::atomic<uint64_t> command_graph_node_creation_next{0};
+
 enum command_graph_walk_search_t
 {
     COMMAND_GRAPH_WALK_SEARCH_DFS,
@@ -185,6 +189,9 @@ struct command_graph_node_t
         // TODO
     };
 
+    /* creation index (command_graph_node_creation_next) */
+    uint64_t creation_index;
+
     /* constructor/destructor */
     command_graph_node_t(
         const device_unique_id_t device_unique_id,
@@ -195,7 +202,8 @@ struct command_graph_node_t
         successors(),
         iterator_index(0),
         walk_id(0),
-        type(type)
+        type(type),
+        creation_index(command_graph_node_creation_next.fetch_add(1, std::memory_order_relaxed))
     {}
 
     command_graph_node_t(

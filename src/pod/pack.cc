@@ -39,13 +39,17 @@
 # include <cgir/command-graph.hpp>
 
 # include <algorithm>
+# include <functional>
 # include <map>
+# include <queue>
 # include <set>
 # include <tuple>
 # include <unordered_map>
 # include <vector>
 
 # include <assert.h>
+# include <stdlib.h>
+# include <string.h>
 
 CGIR_NAMESPACE_USE;
 
@@ -64,6 +68,45 @@ CGIR_NAMESPACE_USE;
  * commands, and on a multi-device graph serializes whole devices. Admissible
  * also implies convex, so it rules out the cycle a non-convex packing creates.
  */
+
+/*
+ * CGIR_PACK_STRATEGY selects the partition (default "greedy"):
+ *  - greedy:  a low-cost, admissible but not always coarsest partition: a
+ *             single-device graph is one part; otherwise, contract same-device
+ *             false twins and serial pairs of the quotient graph, restarting
+ *             from a node whenever it grows, to a fixed point;
+ *  - refinement (or modules): the coarsest admissible partition (below);
+ *  - pytorch: the graph partition of PyTorch Inductor (torch/_inductor/
+ *             scheduler.py, 2.9), for comparison. Inductor orders the nodes
+ *             topologically (reorder_for_minimizing_partition: Kahn's
+ *             algorithm that drains every ready host node, then every ready
+ *             device node, each in program order, and repeats), moves host
+ *             nodes without predecessors to the front and those feeding only
+ *             the exit to the back (reorder_for_partition_with_simple_
+ *             dependency), then cuts the order wherever the device changes
+ *             (graph_partition). A device run is captured from one stream, and
+ *             a host run executes eagerly, so each pack runs its commands in
+ *             that order: they are chained. Runs of a topological order are
+ *             convex, so packing them creates no cycle, but it is not
+ *             parallelism-preserving: it orders commands G does not order.
+ *             Device 0 is the host (XKRT_HOST_DEVICE_UNIQUE_ID); control
+ *             nodes, which Inductor does not have, are ordered as soon as
+ *             they are ready and join the run they fall in.
+ */
+enum pack_strategy_t { PACK_STRATEGY_MODULES, PACK_STRATEGY_GREEDY, PACK_STRATEGY_PYTORCH };
+static constexpr device_unique_id_t PACK_HOST_DEVICE = 0;
+
+static pack_strategy_t
+pack_strategy(void)
+{
+    static const pack_strategy_t strategy = [] {
+        const char * s = getenv("CGIR_PACK_STRATEGY");
+        if (s && (strcmp(s, "refinement") == 0 || strcmp(s, "modules") == 0)) return PACK_STRATEGY_MODULES;
+        if (s && strcmp(s, "pytorch") == 0) return PACK_STRATEGY_PYTORCH;
+        return PACK_STRATEGY_GREEDY;
+    }();
+    return strategy;
+}
 
 /* per-node pass storage (the device stays on the node: node->device_unique_id) */
 struct pack_pls_t
@@ -116,88 +159,267 @@ command_graph_t::pass_pack(void)
      * Each split adds a class, so at most |V| - 1 of them happen.          *
      * -------------------------------------------------------------------- */
 
-    /* initial classes: one per device, over the candidates only */
     int ncls = 0;
+    std::vector<int> order;     /* pytorch: the topological order the packs follow */
+    std::vector<int> pos(n, 0);  /* pytorch: index of a node in `order` */
+    /* greedy: a single device and no opaque node make the candidates one
+     * admissible part, {V}, as for the refinement's initial partition below */
+    bool single_device = true;
+    for (int i = 0, first = -1 ; i < n && single_device ; ++i)
     {
-        std::unordered_map<device_unique_id_t, int> by_device;
+        if (!nodes[i].data.candidate)
+            single_device = (nodes[i].node == g_entry || nodes[i].node == g_exit);
+        else if (first < 0)
+            first = i;
+        else
+            single_device = (nodes[i].node->device_unique_id == nodes[first].node->device_unique_id);
+    }
+    if (pack_strategy() == PACK_STRATEGY_GREEDY && single_device)
+    {
+        for (int i = 0 ; i < n ; ++i)
+            if (nodes[i].data.candidate)
+                nodes[i].data.cls = 0;
+        ncls = 1;
+    }
+    else if (pack_strategy() == PACK_STRATEGY_GREEDY)
+    {
+        /* quotient graph: group g holds its members; its neighbors are groups */
+        std::vector<std::set<int>> preds(n), succs(n);
+        std::vector<char> alive(n, 1);
+        std::vector<int> group(n);
         for (int i = 0 ; i < n ; ++i)
         {
+            group[i] = i;
+            for (command_graph_node_t * v : nodes[i].node->successors)
+            {
+                succs[i].insert((int) v->iterator_index);
+                preds[v->iterator_index].insert(i);
+            }
+        }
+        auto can = [&] (int a, int b) {
+            return a != b && alive[a] && alive[b] && nodes[a].data.candidate && nodes[b].data.candidate &&
+                   nodes[a].node->device_unique_id == nodes[b].node->device_unique_id;
+        };
+        auto twins  = [&] (int a, int b) { return preds[a] == preds[b] && succs[a] == succs[b]; };
+        auto serial = [&] (int a, int b) {
+            return succs[a].size() == 1 && *succs[a].begin() == b && preds[b].size() == 1 && *preds[b].begin() == a;
+        };
+        auto merge = [&] (int a, int b) {    /* b into a */
+            for (int x : preds[b]) { succs[x].erase(b); if (x != a) { succs[x].insert(a); preds[a].insert(x); } }
+            for (int y : succs[b]) { preds[y].erase(b); if (y != a) { preds[y].insert(a); succs[a].insert(y); } }
+            preds[a].erase(b); succs[a].erase(b);
+            preds[b].clear(); succs[b].clear();
+            alive[b] = 0;
+            group[b] = a;
+        };
+
+        /* grow the group of i by one false twin or serial neighbor */
+        auto grow = [&] (int i) {
+            for (int p : preds[i])
+                for (int v : succs[p])
+                    if (can(i, v) && twins(i, v)) { merge(i, v); return true; }
+            for (int v : succs[i])
+                if (can(i, v) && serial(i, v)) { merge(i, v); return true; }
+            for (int v : preds[i])
+                if (can(i, v) && serial(v, i)) { merge(i, v); return true; }
+            return false;
+        };
+
+        /* from each node, grow its group while it can (a growth may enable new
+         * ones); sweep again until no group grows: the fixed point */
+        for (bool again = true ; again ; )
+        {
+            again = false;
+            for (int i = 0 ; i < n ; ++i)
+                while (alive[i] && nodes[i].data.candidate && grow(i))
+                    again = true;
+        }
+
+        for (int i = 0 ; i < n ; ++i)
+            if (nodes[i].data.candidate)
+            {
+                int g = i;
+                while (group[g] != g)
+                    g = group[g];
+                nodes[i].data.cls = g;
+            }
+        ncls = n;
+    }
+    else if (pack_strategy() == PACK_STRATEGY_PYTORCH)
+    {
+        auto is_cmd = [&] (int i) {
+            return nodes[i].data.candidate && nodes[i].node->type == COMMAND_GRAPH_NODE_TYPE_COMMAND;
+        };
+        auto is_host = [&] (int i) { return is_cmd(i) && nodes[i].node->device_unique_id == PACK_HOST_DEVICE; };
+
+        /* reorder_for_minimizing_partition: ready nodes by creation (program) order */
+        auto later = [&] (int a, int b) { return nodes[a].node->creation_index > nodes[b].node->creation_index; };
+        using heap_t = std::priority_queue<int, std::vector<int>, decltype(later)>;
+        heap_t ctl(later), host(later), dev(later);
+        auto push = [&] (int i) { (!is_cmd(i) ? ctl : is_host(i) ? host : dev).push(i); };
+
+        std::vector<int> indeg(n, 0);
+        for (int i = 0 ; i < n ; ++i)
+            for (command_graph_node_t * v : nodes[i].node->successors)
+                ++indeg[v->iterator_index];
+        for (int i = 0 ; i < n ; ++i)
+            if (indeg[i] == 0)
+                push(i);
+
+        auto take = [&] (heap_t & h) {
+            const int i = h.top();
+            h.pop();
+            order.push_back(i);
+            for (command_graph_node_t * v : nodes[i].node->successors)
+                if (--indeg[v->iterator_index] == 0)
+                    push((int) v->iterator_index);
+        };
+        auto drain = [&] (heap_t & h) {
+            while (!h.empty() || !ctl.empty())
+                take(ctl.empty() ? h : ctl);
+        };
+        while ((int) order.size() < n)
+        {
+            drain(host);
+            drain(dev);
+        }
+
+        /* reorder_for_partition_with_simple_dependency */
+        {
+            std::vector<int> front, middle, back;
+            for (int i : order)
+            {
+                command_graph_node_t * u = nodes[i].node;
+                const bool no_pred = is_host(i) && u->predecessors.size() == 1 && u->predecessors.front() == g_entry;
+                const bool to_exit = is_host(i) && u->successors.size()   == 1 && u->successors.front()   == g_exit;
+                (no_pred ? front : to_exit ? back : middle).push_back(i);
+            }
+            /* the entry stays first and the exit last */
+            order.clear();
+            order.push_back(middle.front());
+            order.insert(order.end(), front.begin(), front.end());
+            order.insert(order.end(), middle.begin() + 1, middle.end() - 1);
+            order.insert(order.end(), back.begin(), back.end());
+            order.push_back(middle.back());
+            assert(nodes[order.front()].node == g_entry && nodes[order.back()].node == g_exit);
+        }
+
+        /* graph_partition: cut the order wherever the device changes; an
+         * opaque node also ends the run */
+        int run = -1;
+        bool have_dev = false;
+        device_unique_id_t run_dev = 0;
+        for (int k = 0 ; k < n ; ++k)
+        {
+            const int i = order[k];
+            pos[i] = k;
+            command_graph_node_t * u = nodes[i].node;
             if (!nodes[i].data.candidate)
+            {
+                if (u != g_entry && u != g_exit)
+                    run = -1;
                 continue ;
-            auto it = by_device.find(nodes[i].node->device_unique_id);
-            if (it == by_device.end())
-                it = by_device.emplace(nodes[i].node->device_unique_id, ncls++).first;
-            nodes[i].data.cls = it->second;
+            }
+            if (u->type == COMMAND_GRAPH_NODE_TYPE_COMMAND)
+            {
+                /* a run of control nodes only takes its first command's device */
+                if (run < 0 || (have_dev && u->device_unique_id != run_dev))
+                    run = ncls++;
+                run_dev  = u->device_unique_id;
+                have_dev = true;
+            }
+            else if (run < 0)
+            {
+                run = ncls++;
+                have_dev = false;
+            }
+            nodes[i].data.cls = run;
         }
     }
-
-    /* A splitter is a node outside the class it splits. With a single class,
-     * the only nodes outside it are the entry, the exit, and the opaque nodes
-     * a previous pass left behind. The entry precedes and the exit follows
-     * every command, so neither can split anything: if there is no opaque node
-     * either, the initial partition is already the answer and the |V|^2-bit
-     * precedence matrix is never built. This is the single-device case. */
-    bool may_split = (ncls > 1);
-    if (!may_split)
-        for (int i = 0 ; i < n ; ++i)
-            if (!nodes[i].data.candidate && nodes[i].node != g_entry && nodes[i].node != g_exit)
-            {
-                may_split = true;
-                break ;
-            }
-
-    if (may_split)
+    else
     {
-        /* reachability of the *original* graph: r.test(a, b) iff a < b (the
-         * diagonal is set, but a splitter is never a member of the class it
-         * splits, so the pairs tested below always have a != b) */
-        bitset2d_t<uint64_t, command_graph_node_index_t> r(n);
-        this->walk<COMMAND_GRAPH_WALK_SEARCH_DFS, COMMAND_GRAPH_WALK_ORDER_POST>(
-            [&] (command_graph_node_t * node)
-            {
-                r.set(node->iterator_index, node->iterator_index);
-                for (command_graph_node_t * succ : node->successors)
-                    r.or_rows(node->iterator_index, succ->iterator_index);
-            }
-        );
-
-        /* (class, x precedes v, v precedes x) -> class of v after the split */
-        std::map<std::tuple<int, bool, bool>, int> bucket;
-        std::set<int> touched;      /* classes that already kept their index */
-
-        bool changed = true;
-        while (changed)
+        /* initial classes: one per device, over the candidates only */
         {
-            changed = false;
-
-            for (int x = 0 ; x < n ; ++x)
+            std::unordered_map<device_unique_id_t, int> by_device;
+            for (int i = 0 ; i < n ; ++i)
             {
-                const int  xcls = nodes[x].data.cls;
-                const auto xi   = (command_graph_node_index_t) x;
-                bucket.clear();
-                touched.clear();
+                if (!nodes[i].data.candidate)
+                    continue ;
+                auto it = by_device.find(nodes[i].node->device_unique_id);
+                if (it == by_device.end())
+                    it = by_device.emplace(nodes[i].node->device_unique_id, ncls++).first;
+                nodes[i].data.cls = it->second;
+            }
+        }
 
-                for (int v = 0 ; v < n ; ++v)
+        /* A splitter is a node outside the class it splits. With a single class,
+         * the only nodes outside it are the entry, the exit, and the opaque nodes
+         * a previous pass left behind. The entry precedes and the exit follows
+         * every command, so neither can split anything: if there is no opaque node
+         * either, the initial partition is already the answer and the |V|^2-bit
+         * precedence matrix is never built. This is the single-device case. */
+        bool may_split = (ncls > 1);
+        if (!may_split)
+            for (int i = 0 ; i < n ; ++i)
+                if (!nodes[i].data.candidate && nodes[i].node != g_entry && nodes[i].node != g_exit)
                 {
-                    const int c = nodes[v].data.cls;
-                    if (c < 0 || c == xcls)
-                        continue ;      /* not a candidate, or x is inside v's class */
+                    may_split = true;
+                    break ;
+                }
 
-                    const auto vi = (command_graph_node_index_t) v;
-                    const auto key = std::make_tuple(c, r.test(xi, vi), r.test(vi, xi));
+        if (may_split)
+        {
+            /* reachability of the *original* graph: r.test(a, b) iff a < b (the
+             * diagonal is set, but a splitter is never a member of the class it
+             * splits, so the pairs tested below always have a != b) */
+            bitset2d_t<uint64_t, command_graph_node_index_t> r(n);
+            this->walk<COMMAND_GRAPH_WALK_SEARCH_DFS, COMMAND_GRAPH_WALK_ORDER_POST>(
+                [&] (command_graph_node_t * node)
+                {
+                    r.set(node->iterator_index, node->iterator_index);
+                    for (command_graph_node_t * succ : node->successors)
+                        r.or_rows(node->iterator_index, succ->iterator_index);
+                }
+            );
 
-                    auto it = bucket.find(key);
-                    if (it == bucket.end())
+            /* (class, x precedes v, v precedes x) -> class of v after the split */
+            std::map<std::tuple<int, bool, bool>, int> bucket;
+            std::set<int> touched;      /* classes that already kept their index */
+
+            bool changed = true;
+            while (changed)
+            {
+                changed = false;
+
+                for (int x = 0 ; x < n ; ++x)
+                {
+                    const int  xcls = nodes[x].data.cls;
+                    const auto xi   = (command_graph_node_index_t) x;
+                    bucket.clear();
+                    touched.clear();
+
+                    for (int v = 0 ; v < n ; ++v)
                     {
-                        /* the first key seen for a class keeps the class index,
-                         * the next ones open a new class */
-                        const bool first = touched.insert(c).second;
-                        const int  id    = first ? c : ncls++;
-                        it = bucket.emplace(key, id).first;
-                        if (!first)
-                            changed = true;
+                        const int c = nodes[v].data.cls;
+                        if (c < 0 || c == xcls)
+                            continue ;      /* not a candidate, or x is inside v's class */
+
+                        const auto vi = (command_graph_node_index_t) v;
+                        const auto key = std::make_tuple(c, r.test(xi, vi), r.test(vi, xi));
+
+                        auto it = bucket.find(key);
+                        if (it == bucket.end())
+                        {
+                            /* the first key seen for a class keeps the class index,
+                             * the next ones open a new class */
+                            const bool first = touched.insert(c).second;
+                            const int  id    = first ? c : ncls++;
+                            it = bucket.emplace(key, id).first;
+                            if (!first)
+                                changed = true;
+                        }
+                        nodes[v].data.cls = it->second;
                     }
-                    nodes[v].data.cls = it->second;
                 }
             }
         }
@@ -326,6 +548,22 @@ command_graph_t::pass_pack(void)
      * boundary removal a member's remaining edges are all internal, so a source
      * has no predecessor and a sink no successor. (is_serial stays false here;
      * linear task chains are handled by the dedicated 'sequence' pass.) */
+    /* pytorch: a pack runs its members in order (one captured stream, or
+     * eager host execution) */
+    if (pack_strategy() == PACK_STRATEGY_PYTORCH)
+        for (auto & kv : mat)
+        {
+            auto & members = island[kv.first];
+            std::sort(members.begin(), members.end(),
+                [&] (command_graph_node_t * a, command_graph_node_t * b) {
+                    return pos[a->iterator_index] < pos[b->iterator_index];
+                });
+            for (size_t k = 1 ; k < members.size() ; ++k)
+                if (std::find(members[k - 1]->successors.begin(), members[k - 1]->successors.end(), members[k])
+                        == members[k - 1]->successors.end())
+                    members[k - 1]->precedes(members[k]);
+        }
+
     for (auto & kv : mat)
     {
         island_mat_t & M       = kv.second;
